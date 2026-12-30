@@ -46,6 +46,7 @@ import {
   type KitBucket,
 } from "./tour-buildings";
 import { buildRoadNetworkGeometry, CURB_HEIGHT_M } from "./tour-roads";
+import { isNavigationCode, readNavigationInput, slideMove, speedScaleFromWheel } from "./tour-controls";
 import { buildPitchedRoofGeometry } from "./tour-roofs";
 import {
   clampPointToTrustPoly,
@@ -103,7 +104,14 @@ import {
 const EYE_HEIGHT = 1.64;
 const WALK_FOV = 62;
 const WALK_SPEED = 6.8;
-const SPRINT_MULT = 2.4;
+const MAX_MOVE_SPEED = 60;
+const TURN_SPEED_DEG = 95;
+const RISE_SPEED = 3.2;
+const EYE_OFFSET_MIN = -1;
+const EYE_OFFSET_MAX = 12;
+const WHEEL_STEP_M = 3;
+const DRAG_PAN_M_PER_PX = 0.02;
+const CLICK_SLOP_PX = 5;
 const PLAYER_RADIUS = 0.52;
 const OVERLOOK_DEFAULT_ALT = 64;
 const OVERLOOK_MIN_ALT = 22;
@@ -608,6 +616,7 @@ export type TourEngineCallbacks = {
   onTreeAudit?: (audit: { placed: number; onRoads: number; inBuildings: number }) => void;
   onTrustStats?: (stats: TrustStats) => void;
   onInteraction?: (kind: "walk" | "look" | "zoom") => void;
+  onSpeedScaleChange?: (scale: number) => void;
 };
 
 export class AsuncionTourEngine {
@@ -714,8 +723,16 @@ export class AsuncionTourEngine {
   private overlookPitchDeg = -42;
   private targetOverlookPitchDeg = -42;
   private keys = new Set<string>();
+  private speedScale = 1;
+  private eyeOffset = 0;
+  /** Metres still to travel along the view heading, queued by the wheel. */
+  private wheelTravel = 0;
+  /** Sideways metres queued by a middle-button drag. */
+  private panTravel = 0;
   private dragging = false;
   private dragMoved = false;
+  private dragDistance = 0;
+  private heldButtons = 0;
   private lastPointerX = 0;
   private lastPointerY = 0;
   private pointerDownTime = 0;
@@ -3319,6 +3336,9 @@ export class AsuncionTourEngine {
     this.velX = 0;
     this.velZ = 0;
     this.walkTarget = null;
+    this.wheelTravel = 0;
+    this.panTravel = 0;
+    this.eyeOffset = 0;
     this.eyeY = this.sampleWalkGroundY(tx, tz) + EYE_HEIGHT;
     this.eyeInit = true;
     if (typeof azimuthDeg === "number" && Number.isFinite(azimuthDeg)) {
@@ -3454,9 +3474,15 @@ export class AsuncionTourEngine {
     }, sig);
 
     dom.addEventListener("pointerdown", (e) => {
-      if (e.button !== 0) return;
+      if (e.button > 2) return;
+      // Stops middle-button autoscroll; focus moves off the last pressed toolbar button
+      // so that Space slows the walk down instead of pressing that button again.
+      if (e.button === 1) e.preventDefault();
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
       this.dragging = true;
-      this.dragMoved = false;
+      this.dragMoved = e.button !== 0;
+      this.dragDistance = 0;
+      this.heldButtons = e.buttons;
       this.pointerDownTime = performance.now();
       this.lastPointerX = e.clientX;
       this.lastPointerY = e.clientY;
@@ -3467,20 +3493,29 @@ export class AsuncionTourEngine {
       if (this.dragging) {
         const dx = e.clientX - this.lastPointerX;
         const dy = e.clientY - this.lastPointerY;
-        if (Math.abs(dx) + Math.abs(dy) > 2) {
-          this.dragMoved = true;
-          this.callbacks.onInteraction?.("look");
-        }
+        this.heldButtons = e.buttons;
+        this.dragDistance += Math.abs(dx) + Math.abs(dy);
+        if (this.dragDistance > CLICK_SLOP_PX) this.dragMoved = true;
         this.lastPointerX = e.clientX;
         this.lastPointerY = e.clientY;
+
+        // D5: both buttons change height, the middle button pans, one button looks around
+        const bothButtons = (e.buttons & 3) === 3;
+        const middleButton = (e.buttons & 4) !== 0;
+        if (bothButtons || middleButton) {
+          this.dragMoved = true;
+          this.changeHeight(-dy * DRAG_PAN_M_PER_PX);
+          if (middleButton) this.panTravel += dx * DRAG_PAN_M_PER_PX;
+          return;
+        }
+
+        if (this.dragMoved) this.callbacks.onInteraction?.("look");
         const baseSens = this.overlook ? 0.16 : 0.22;
         const sens = baseSens / Math.max(0.8, this.zoom);
-        this.targetYawDeg -= dx * sens;
-        if (this.overlook) {
-          this.targetOverlookPitchDeg = Math.max(-82, Math.min(42, this.targetOverlookPitchDeg - dy * sens));
-        } else {
-          this.targetPitchDeg = Math.max(-78, Math.min(78, this.targetPitchDeg - dy * sens));
-        }
+        // The mouse steers the gaze (D5/Lumion); a finger drags the scene (maps, Street View)
+        const dir = e.pointerType === "touch" ? -1 : 1;
+        this.targetYawDeg += dir * dx * sens;
+        this.tiltBy(-dir * dy * sens);
         return;
       }
       const now = performance.now();
@@ -3504,7 +3539,7 @@ export class AsuncionTourEngine {
           const st = pinHits[0].object.userData.photostop as TourPhotostop | undefined;
           if (st) {
             this.callbacks.onPhotostopSelect?.(st);
-            this.dragging = false;
+            this.endDrag();
             return;
           }
         }
@@ -3524,30 +3559,74 @@ export class AsuncionTourEngine {
           this.callbacks.onBuildingSelect?.(null);
         }
       }
-      this.dragging = false;
+      this.endDrag();
     }, sig);
+    dom.addEventListener("pointercancel", () => this.endDrag(), sig);
+    dom.addEventListener("contextmenu", (e) => e.preventDefault(), sig);
 
     dom.addEventListener("wheel", (e) => {
       e.preventDefault();
-      if (this.overlook) {
+      if (((e.buttons | this.heldButtons) & 2) !== 0) {
+        this.speedScale = speedScaleFromWheel(this.speedScale, e.deltaMode ? e.deltaY * 33 : e.deltaY);
+        this.callbacks.onSpeedScaleChange?.(this.speedScale);
+      } else if (this.overlook) {
         this.overlookAlt = Math.max(OVERLOOK_MIN_ALT, Math.min(OVERLOOK_MAX_ALT, this.overlookAlt + e.deltaY * 0.08));
       } else {
         const dy = e.deltaMode ? e.deltaY * 33 : e.deltaY;
-        this.targetZoom = zoomFromWheelDelta(this.targetZoom, dy, e.ctrlKey);
-        this.callbacks.onInteraction?.("zoom");
+        if (e.ctrlKey) {
+          // Ctrl + wheel, which is also what a trackpad pinch sends
+          this.targetZoom = zoomFromWheelDelta(this.targetZoom, dy, true);
+          this.callbacks.onInteraction?.("zoom");
+        } else if (this.started) {
+          const notches = Math.max(-1.2, Math.min(1.2, -dy / 100));
+          const limit = WHEEL_STEP_M * 4;
+          this.wheelTravel = Math.max(-limit, Math.min(limit, this.wheelTravel + notches * WHEEL_STEP_M));
+          this.walkTarget = null;
+        }
       }
     }, { passive: false, signal: this.abortCtrl.signal });
 
     window.addEventListener("keydown", (e) => {
       const el = e.target as HTMLElement | null;
-      if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable)) return;
-      this.keys.add(e.key.toLowerCase());
+      if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable)) return;
+      // Browser shortcuts such as Ctrl+S must not walk (macOS never sends their keyup)
+      if (e.ctrlKey || e.metaKey || e.altKey || !isNavigationCode(e.code)) return;
+      if (el?.closest("dialog")) return;
+      // Space keeps activating a button reached with the keyboard
+      if (e.code === "Space" && el?.closest("button, a, summary")) return;
+      if (e.code === "Space" || e.code.startsWith("Arrow")) e.preventDefault();
+      this.keys.add(e.code);
     }, sig);
     window.addEventListener("keyup", (e) => {
-      this.keys.delete(e.key.toLowerCase());
+      if (e.key === "Meta") this.keys.clear();
+      else this.keys.delete(e.code);
     }, sig);
     dom.addEventListener("pointerleave", () => this.callbacks.onBuildingHover?.(null, 0, 0), sig);
-    window.addEventListener("blur", () => this.keys.clear(), sig);
+    window.addEventListener("blur", () => {
+      this.keys.clear();
+      this.endDrag();
+    }, sig);
+  }
+
+  private endDrag() {
+    this.dragging = false;
+    this.heldButtons = 0;
+  }
+
+  private tiltBy(deg: number) {
+    if (this.overlook) {
+      this.targetOverlookPitchDeg = Math.max(-82, Math.min(42, this.targetOverlookPitchDeg + deg));
+    } else {
+      this.targetPitchDeg = Math.max(-78, Math.min(78, this.targetPitchDeg + deg));
+    }
+  }
+
+  private changeHeight(metres: number) {
+    if (this.overlook) {
+      this.overlookAlt = Math.max(OVERLOOK_MIN_ALT, Math.min(OVERLOOK_MAX_ALT, this.overlookAlt + metres * 8));
+    } else {
+      this.eyeOffset = Math.max(EYE_OFFSET_MIN, Math.min(EYE_OFFSET_MAX, this.eyeOffset + metres));
+    }
   }
 
   private loop = () => {
@@ -3556,7 +3635,7 @@ export class AsuncionTourEngine {
 
     const now = performance.now();
     const rawFrameMs = now - this.lastTime;
-    const dt = Math.min(0.05, Math.max(0.001, rawFrameMs / 1000));
+    const dt = Math.min(0.1, Math.max(0.001, rawFrameMs / 1000));
     this.lastTime = now;
     this.elapsed += dt;
 
@@ -3617,21 +3696,12 @@ export class AsuncionTourEngine {
     }
     const lift = this.overlookBlend * this.overlookBlend * (3 - 2 * this.overlookBlend);
 
-    // Sunfall-inspired keyboard turning (Q/E) and vertical look (R/F)
-    const turnInput = (this.keys.has("q") ? 1 : 0) - (this.keys.has("e") ? 1 : 0);
-    if (turnInput !== 0) {
-      this.targetYawDeg += turnInput * 82 * dt;
-      this.callbacks.onInteraction?.("look");
-    }
-    const pitchInput = (this.keys.has("r") ? 1 : 0) - (this.keys.has("f") ? 1 : 0);
-    if (pitchInput !== 0) {
-      if (this.overlook) {
-        this.targetOverlookPitchDeg = Math.max(-82, Math.min(42, this.targetOverlookPitchDeg + pitchInput * 56 * dt));
-      } else {
-        this.targetPitchDeg = Math.max(-78, Math.min(78, this.targetPitchDeg + pitchInput * 56 * dt));
-      }
-      this.callbacks.onInteraction?.("look");
-    }
+    // Keyboard look (side arrows, R/F) and height (Q/E)
+    const input = readNavigationInput(this.keys);
+    if (input.turn !== 0) this.targetYawDeg += input.turn * TURN_SPEED_DEG * dt;
+    if (input.tilt !== 0) this.tiltBy(input.tilt * 56 * dt);
+    if (input.turn !== 0 || input.tilt !== 0) this.callbacks.onInteraction?.("look");
+    if (input.rise !== 0) this.changeHeight(input.rise * RISE_SPEED * input.speedMult * dt);
 
     // Smooth damped look (yaw/pitch)
     const yawDiff = shortestAngleDeltaDeg(this.yawDeg, this.targetYawDeg);
@@ -3654,21 +3724,19 @@ export class AsuncionTourEngine {
     const rightX = Math.cos(yawRad);
     const rightZ = Math.sin(yawRad);
 
-    let mx = 0;
-    let mz = 0;
-    if (this.keys.has("w") || this.keys.has("arrowup")) { mx += fwdX; mz += fwdZ; }
-    if (this.keys.has("s") || this.keys.has("arrowdown")) { mx -= fwdX; mz -= fwdZ; }
-    if (this.keys.has("d") || this.keys.has("arrowright")) { mx += rightX; mz += rightZ; }
-    if (this.keys.has("a") || this.keys.has("arrowleft")) { mx -= rightX; mz -= rightZ; }
+    let mx = fwdX * input.forward + rightX * input.strafe;
+    let mz = fwdZ * input.forward + rightZ * input.strafe;
 
     let targetVX = 0;
     let targetVZ = 0;
-    if (mx !== 0 || mz !== 0) {
+    if (input.forward !== 0 || input.strafe !== 0) {
       const len = Math.hypot(mx, mz);
       mx /= len;
       mz /= len;
-      const sprint = this.keys.has("shift") ? SPRINT_MULT : 1;
-      const speed = WALK_SPEED * sprint * (1 + lift * 2.2);
+      const speed = Math.min(
+        MAX_MOVE_SPEED,
+        WALK_SPEED * input.speedMult * this.speedScale * (1 + lift * 2.2)
+      );
       targetVX = mx * speed;
       targetVZ = mz * speed;
       this.walkTarget = null;
@@ -3705,26 +3773,36 @@ export class AsuncionTourEngine {
     this.velX = nextVel.x;
     this.velZ = nextVel.z;
 
-    const moving = Math.hypot(this.velX, this.velZ) > 0.02;
-    if (moving) {
-      const [clampedX, clampedZ] = clampPointToTrustPoly(
-        this.px + this.velX * dt,
-        this.pz + this.velZ * dt,
-        TRUSTED_ZONE_POLY,
-        2
-      );
+    // Queued wheel and pan travel is eased out over a few frames
+    const ease = this.prefersReducedMotion ? 1 : 1 - Math.exp(-dt * 9);
+    const wheelStep = this.wheelTravel * ease;
+    const panStep = this.panTravel * ease;
+    this.wheelTravel = Math.abs(this.wheelTravel) < 0.01 ? 0 : this.wheelTravel - wheelStep;
+    this.panTravel = Math.abs(this.panTravel) < 0.01 ? 0 : this.panTravel - panStep;
+    if (wheelStep !== 0) this.callbacks.onInteraction?.("walk");
 
+    const stepX = this.velX * dt + fwdX * wheelStep + rightX * panStep;
+    const stepZ = this.velZ * dt + fwdZ * wheelStep + rightZ * panStep;
+    if (Math.hypot(stepX, stepZ) > 0.0002) {
+      const [clampedX, clampedZ] = clampPointToTrustPoly(this.px + stepX, this.pz + stepZ, TRUSTED_ZONE_POLY, 2);
       if (lift > 0.35) {
         this.px = clampedX;
         this.pz = clampedZ;
       } else {
-        const movedX = !this.collides(clampedX, this.pz);
-        const movedZ = !this.collides(this.px, clampedZ);
-        if (movedX) this.px = clampedX;
-        else this.velX = 0;
-        if (movedZ) this.pz = clampedZ;
-        else this.velZ = 0;
-        if (!movedX && !movedZ && this.walkTarget) {
+        const next = slideMove(
+          this.px,
+          this.pz,
+          clampedX - this.px,
+          clampedZ - this.pz,
+          (x, z) => this.collides(x, z)
+        );
+        this.px = next.x;
+        this.pz = next.z;
+        if (next.blocked) {
+          this.velX = 0;
+          this.velZ = 0;
+          this.wheelTravel = 0;
+          this.panTravel = 0;
           this.walkTarget = null;
         }
       }
@@ -3748,7 +3826,8 @@ export class AsuncionTourEngine {
     }
 
     const groundY = this.sampleWalkGroundY(this.px, this.pz);
-    const desiredEyeY = groundY + EYE_HEIGHT + (this.overlookAlt - EYE_HEIGHT) * lift;
+    const desiredEyeY = 
+      groundY + EYE_HEIGHT + this.eyeOffset * (1 - lift) + (this.overlookAlt - EYE_HEIGHT) * lift;
     if (!this.eyeInit || this.prefersReducedMotion) {
       this.eyeY = desiredEyeY;
       this.eyeInit = true;
