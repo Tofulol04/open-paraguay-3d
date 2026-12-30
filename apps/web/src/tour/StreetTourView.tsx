@@ -105,6 +105,8 @@ export function StreetTourView({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [osmMapOpen, setOsmMapOpen] = useState(false);
   const [hintHidden, setHintHidden] = useState(false);
+  const [speedScale, setSpeedScale] = useState<number | null>(null);
+  const speedTimerRef = useRef<number | undefined>(undefined);
   const hintStateRef = useRef({ looked: false, walked: false, timer: 0 });
   const urlTimerRef = useRef<number | undefined>(undefined);
   const [pose, setPose] = useState<TourCameraPose>({
@@ -173,6 +175,11 @@ export function StreetTourView({
             if (st.walked && st.looked && !st.timer) {
               st.timer = window.setTimeout(() => setHintHidden(true), 2200);
             }
+          },
+          onSpeedScaleChange: (scale) => {
+            setSpeedScale(scale);
+            window.clearTimeout(speedTimerRef.current);
+            speedTimerRef.current = window.setTimeout(() => setSpeedScale(null), 1400);
           },
           onMinimapVectorData: (data) => setVectorData(data),
           onPhotostopSelect: (st) => {
@@ -320,6 +327,8 @@ export function StreetTourView({
         toggleSdfAo();
       } else if (k === "p") {
         setStopListOpen((prev) => !prev);
+      } else if (k === "h") {
+        setHintHidden((prev) => !prev);
       } else if (k === "m") {
         setOsmMapOpen((prev) => !prev);
       } else if (k === "escape") {
@@ -933,12 +942,19 @@ export function StreetTourView({
       {started && (
         <div className="tour-glass tour-hint" data-hidden={String(hintHidden)}>
           <span><strong>WASD</strong> caminar</span>
+          <span><strong>Botón derecho o ← →</strong> girar</span>
+          <span><strong>Rueda</strong> avanzar</span>
           <span><strong>Shift</strong> rápido</span>
-          <span><strong>Arrastrá / Q·E</strong> mirar</span>
-          <span><strong>Rueda</strong> zoom</span>
-          <span><strong>Clic suelo</strong> ir ahí</span>
+          <span><strong>Espacio</strong> lento</span>
+          <span><strong>Q·E</strong> subir y bajar</span>
+          <span><strong>Clic</strong> ir ahí</span>
           <span><strong>V</strong> aérea</span>
-          <span><strong>T</strong> hora</span>
+          <span><strong>H</strong> ayuda</span>
+        </div>
+      )}
+      {started && speedScale !== null && (
+        <div className="tour-glass tour-speed" role="status">
+          Velocidad <strong>{speedScale.toFixed(1)}×</strong>
         </div>
       )}
     </div>

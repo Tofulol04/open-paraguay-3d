@@ -174,7 +174,7 @@ export function TourMinimap({
         )}
       </div>
       <div className="tour-minimap-foot">
-        <span>{pose.overlook ? `Aérea · ${Math.round(pose.altitudeM)} m` : "Calle · 1,64 m"}</span>
+        <span>{pose.overlook ? `Aérea · ${Math.round(pose.altitudeM)} m` : `Calle · ${pose.altitudeM.toLocaleString("es-PY", { maximumFractionDigits: 1 })} m`}</span>
         <span>{Math.round(heading)}°</span>
       </div>
     </aside>
